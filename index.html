@@ -1,0 +1,63 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Relay - Alex's AI assistant</title>
+<meta http-equiv="Content-Security-Policy" content="worker-src 'self' blob:;">
+<style>
+ html,body{margin:0;height:100%;background:#0f1b2d;color:#eef3fa;font-family:system-ui,Segoe UI,Arial,sans-serif}
+ .wrap{display:flex;flex-direction:column;align-items:center;justify-content:center;height:100%;gap:18px}
+ .dot{width:150px;height:150px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#7cc4ff,#2b6cb0);box-shadow:0 0 0 0 rgba(124,196,255,.6);transition:transform .2s}
+ .speaking .dot{animation:pulse 1s infinite;transform:scale(1.08)}
+ @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(124,196,255,.6)}100%{box-shadow:0 0 0 40px rgba(124,196,255,0)}}
+ h1{margin:0;font-size:44px;font-weight:650} p{margin:0;font-size:22px;opacity:.8} #st{font-size:18px;opacity:.6}
+</style></head>
+<body><div class="wrap" id="w"><div class="dot"></div><h1>Relay</h1><p>Alex Debord's AI assistant &middot; no approval authority</p><div id="st">starting&hellip;</div></div>
+<script type="module">
+// Runs inside the Recall.ai meeting bot (output_media camera = this page).
+// getUserMedia() here returns the MIXED meeting audio; audio this page plays is heard in the meeting.
+// Speaker names come from the bot's real-time transcript websocket and are passed to the
+// ElevenLabs agent as non-interrupting contextual updates: "[speaker label from meeting platform] Name: text".
+import { Conversation } from "https://esm.sh/@elevenlabs/client@1.42.1";
+const q = new URLSearchParams(location.hash.slice(1));
+const st = (s) => { document.getElementById("st").textContent = s; console.log("[relay] " + s); };
+const signedUrl = q.get("signed_url"), agentId = q.get("agent_id");
+const dv = q.get("dv") ? JSON.parse(decodeURIComponent(escape(atob(q.get("dv"))))) : {};
+const maxSec = parseInt(q.get("max") || "3900", 10);
+const tsws = q.get("tsws") || "wss://meeting-data.bot.recall.ai/api/v1/transcript";
+const selfName = (q.get("self") || "Relay").toLowerCase();
+let conv = null, pending = [];
+function label(name, text) {
+  const msg = "[speaker label from meeting platform] " + name + ": " + text;
+  if (conv) { try { conv.sendContextualUpdate(msg); } catch (e) { console.log("[relay] ctx err " + e); } } else pending.push(msg);
+  console.log("[relay] ctx " + msg);
+}
+function connectTranscript() {
+  const ws = new WebSocket(tsws);
+  ws.onopen = () => console.log("[relay] transcript ws open");
+  ws.onclose = () => { console.log("[relay] transcript ws closed, retrying"); setTimeout(connectTranscript, 3000); };
+  ws.onmessage = (ev) => {
+    let o; try { o = JSON.parse(ev.data); } catch { return; }
+    if (o.event && o.event !== "transcript.data") return;           // ignore partials
+    const d = (o.data && o.data.data) || o.data || o;
+    const words = d.words || (d.transcript && d.transcript.words) || [];
+    const text = words.map(w => w.text).join(" ").replace(/\s+([,.?!])/g, "$1").trim();
+    const name = (d.participant && d.participant.name) || (d.transcript && d.transcript.speaker) || "Unknown speaker";
+    if (!text || name.toLowerCase().includes(selfName)) return;    // skip Relay's own voice
+    label(name, text);
+  };
+}
+connectTranscript();
+try {
+  conv = await Conversation.startSession({
+    ...(signedUrl ? { signedUrl } : { agentId }),
+    connectionType: "websocket",
+    dynamicVariables: dv,
+    overrides: { conversation: { maxDurationSeconds: maxSec } },
+    onConnect: ({ conversationId }) => { st("in meeting, listening"); console.log("[relay] conversation_id " + conversationId); },
+    onDisconnect: (d) => st("disconnected " + JSON.stringify(d || {})),
+    onError: (e) => console.log("[relay] error " + e),
+    onModeChange: ({ mode }) => { document.getElementById("w").className = "wrap " + mode; st(mode === "speaking" ? "speaking" : "listening"); },
+    onMessage: (m) => console.log("[relay] msg " + JSON.stringify(m).slice(0, 300)),
+  });
+  window.relayConversationId = conv.getId();
+  pending.splice(0).forEach(m => conv.sendContextualUpdate(m));
+} catch (e) { st("could not start: " + e); }
+</script></body></html>
